@@ -63,6 +63,11 @@ target("swiftlys2")
     else
         add_shflags("-Wl,-z,noexecstack", {force = true})
 
+        -- CI(steamrt sniper)之外的构建机 libstdc++ 可能更新,动态链接会把
+        -- GLIBCXX_3.4.32+ 版本要求写进 .so,在旧容器的游戏服务器上加载失败。
+        -- 静态带入 C++ 运行时,使 .so 不依赖目标机的 libstdc++/libgcc_s 版本。
+        add_shflags("-static-libstdc++", "-static-libgcc", {public = true, force = true})
+
         add_defines({
             -- Breakpad config defines
             "BPLOG_MINIMUM_SEVERITY=SEVERITY_CRITICAL",

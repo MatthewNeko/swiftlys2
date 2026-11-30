@@ -162,7 +162,7 @@ internal sealed class MenuInstance : IMenu
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-        return PlayerManagerService.PlayerObjects.Values
+        return PlayerManagerService.PlayerSnapshot
             .Where(player => player.IsValid && !player.IsFakeClient && (player.Controller?.IsValid ?? false))
             .Select(Open)
             .ToList();

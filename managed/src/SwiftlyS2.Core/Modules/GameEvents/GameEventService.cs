@@ -66,11 +66,11 @@ internal class GameEventService : IGameEventService, IDisposable
     {
         var handle = NativeGameEvents.CreateEvent(T.GetName());
 
-        foreach (var (playerId, player) in PlayerManagerService.PlayerObjects)
+        foreach (var player in PlayerManagerService.PlayerSnapshot)
         {
-            if (!player.IsFakeClient)
+            if (player is Player { IsDisposed: false } && !player.IsFakeClient)
             {
-                NativeGameEvents.FireEventToClient(handle, playerId);
+                NativeGameEvents.FireEventToClient(handle, player.PlayerID);
             }
         }
 
@@ -83,11 +83,11 @@ internal class GameEventService : IGameEventService, IDisposable
         var eventObj = T.Create(handle);
         configureEvent(eventObj);
         eventObj.Dispose();
-        foreach (var (playerId, player) in PlayerManagerService.PlayerObjects)
+        foreach (var player in PlayerManagerService.PlayerSnapshot)
         {
-            if (!player.IsFakeClient)
+            if (player is Player { IsDisposed: false } && !player.IsFakeClient)
             {
-                NativeGameEvents.FireEventToClient(handle, playerId);
+                NativeGameEvents.FireEventToClient(handle, player.PlayerID);
             }
         }
 

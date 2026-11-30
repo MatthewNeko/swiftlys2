@@ -1,5 +1,6 @@
 using SwiftlyS2.Core.Events;
 using SwiftlyS2.Core.Players;
+using SwiftlyS2.Core.Scheduler;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.GameEventDefinitions;
 using SwiftlyS2.Shared.Memory;
@@ -56,14 +57,35 @@ internal class CorePlayerService : IDisposable
     private static void OnValidateAuthTicket( ValidateAuthTicketResponse_t response )
     {
         var steamId = response.m_SteamID.GetSteamID64();
-        foreach (var obj in PlayerManagerService.PlayerObjects.Values)
+        if (steamId == 0) return;
+
+        var authorized = response.m_eAuthSessionResponse == EAuthSessionResponse.k_EAuthSessionResponseOK;
+
+        // 本回调跑在 Steamworks 回调线程:直接枚举玩家表(Values 会锁全表)会与主线程
+        // OnTick 争用;改用 steamid → player 字典定位,未命中时退回只读快照遍历。
+        Player? player = null;
+        if (PlayerManagerService.SteamIdToPlayerObjects.TryGetValue(steamId, out var mapped) &&
+            mapped is Player mappedPlayer && !mappedPlayer.IsDisposed && mappedPlayer.UnauthorizedSteamID == steamId)
         {
-            if (obj is Player player && player.UnauthorizedSteamID == steamId)
+            player = mappedPlayer;
+        }
+        else
+        {
+            foreach (var obj in PlayerManagerService.PlayerSnapshot)
             {
-                player.ChangeAuthorizationState(response.m_eAuthSessionResponse == EAuthSessionResponse.k_EAuthSessionResponseOK);
-                return;
+                if (obj is Player p && !p.IsDisposed && p.UnauthorizedSteamID == steamId)
+                {
+                    player = p;
+                    break;
+                }
             }
         }
+
+        if (player == null) return;
+
+        // ChangeAuthorizationState 会派发 OnClientSteamAuthorize 插件事件,
+        // 事件回调假定主线程上下文,QueueOrNow 把它挪回下一 tick 执行。
+        _ = SchedulerManager.QueueOrNow(() => player.ChangeAuthorizationState(authorized));
     }
 
     public void Dispose()

@@ -1,4 +1,4 @@
-﻿using SwiftlyS2.Core.Engine;
+using SwiftlyS2.Core.Engine;
 using SwiftlyS2.Core.Events;
 using SwiftlyS2.Core.EntitySystem;
 using SwiftlyS2.Core.GameHooks;
@@ -455,6 +455,9 @@ internal class Player : IPlayer, IDisposable
             throw new ObjectDisposedException($"Player object (slot={Slot},sessionId={SessionId}) has been disposed.");
         }
     }
+
+    /// <summary>不抛异常的销毁检查,供玩家表快照遍历时过滤刚注销的玩家。</summary>
+    internal bool IsDisposed => _disposed;
 
     public static bool operator ==( Player? left, Player? right )
     {

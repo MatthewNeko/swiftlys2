@@ -1,5 +1,5 @@
 using System.Collections.Concurrent;
-using Spectre.Console;
+using SwiftlyS2.Core.Misc;
 using SwiftlyS2.Core.Natives;
 using SwiftlyS2.Shared.Scheduler;
 
@@ -55,7 +55,7 @@ internal static class SchedulerManager
             }
             catch (Exception ex)
             {
-                AnsiConsole.WriteException(ex);
+                TickExceptionLog.Write("scheduler.worldupdateAsync", ex);
             }
         }
     }
@@ -78,7 +78,7 @@ internal static class SchedulerManager
                 }
                 catch (Exception ex)
                 {
-                    AnsiConsole.WriteException(ex);
+                    TickExceptionLog.Write("scheduler.worldupdate", ex);
                 }
             }
         }
@@ -107,7 +107,7 @@ internal static class SchedulerManager
             }
             catch (Exception ex)
             {
-                AnsiConsole.WriteException(ex);
+                TickExceptionLog.Write("scheduler.onTickAsync", ex);
             }
         }
     }
@@ -165,7 +165,7 @@ internal static class SchedulerManager
                 }
                 catch (Exception ex)
                 {
-                    AnsiConsole.WriteException(ex);
+                    TickExceptionLog.Write("scheduler.nextTick", ex);
                 }
             }
         }
@@ -187,7 +187,7 @@ internal static class SchedulerManager
                 }
                 catch (Exception ex)
                 {
-                    AnsiConsole.WriteException(ex);
+                    TickExceptionLog.Write("scheduler.timer", ex);
                 }
             }
 

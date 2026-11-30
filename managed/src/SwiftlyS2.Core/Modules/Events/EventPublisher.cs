@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Spectre.Console;
 using SwiftlyS2.Shared.Misc;
 using SwiftlyS2.Core.Natives;
 using SwiftlyS2.Core.Commands;
@@ -16,6 +15,7 @@ using SwiftlyS2.Core.EntitySystem;
 using SwiftlyS2.Core.Services;
 using SwiftlyS2.Core.ProtobufDefinitions;
 using SwiftlyS2.Core.Convars;
+using SwiftlyS2.Core.Misc;
 
 namespace SwiftlyS2.Core.Events;
 
@@ -135,7 +135,11 @@ internal static class EventPublisher
 
     private static void Report( Exception e )
     {
-        AnsiConsole.WriteException(e);
+        // 2026-11-30：所有事件回调的 catch 都走这里。原来的 AnsiConsole.WriteException
+        // 每次调用做一次完整 Spectre 异常渲染（毫秒级 + 大量分配），一个每 tick 都抛
+        // 异常的回调就能把游戏线程稳定拖住 5-20ms/帧 —— 表现为"帧过长但 CPU 看起来闲"。
+        // 换成 5s 节流的单行日志；需要完整栈时设 SW2_FULL_EXCEPTIONS=1。
+        TickExceptionLog.Write("events.report", e);
     }
 
     public static void Register()
@@ -358,14 +362,45 @@ internal static class EventPublisher
         }
     }
 
+    // ── 每 tick 耗时插桩（2026-11-30）────────────────────────────────────────
+    // 背景：native 侧 profiler（NekoPerf）看不到 managed 侧的耗时 —— C# 在游戏线程
+    // 上花的时间全部落进"未打点"的空洞里。这里给 OnTick 的两段分别计时：
+    //   scheduler = SchedulerManager.OnTick()（定时器/next-tick 派发）
+    //   tick[N]   = 第 N 个订阅者（插件）的 InvokeOnTick()
+    // 任一段 > 2ms 就打一行（每类 5s 最多一条），游戏线程上谁在烧时间直接见分晓。
+    // 开销：空闲时两次 Stopwatch.GetTimestamp（约 20ns），对 64 tick/s 无感。
+    private const double TickSlowThresholdMs = 2.0;
+    private static long _tickSlowLastLogMs = 0;
+    private static long _tickCounter = 0;
+
+    private static void MaybeLogSlowTick( string site, double ms, long tick )
+    {
+        if (ms < TickSlowThresholdMs) return;
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _tickSlowLastLogMs);
+        if (now - last < 5000) return;
+        if (Interlocked.CompareExchange(ref _tickSlowLastLogMs, now, last) != last) return;
+        Console.Error.WriteLine($"[SW2][tick-slow] tick={tick} {site} took {ms:F1}ms (threshold {TickSlowThresholdMs:F0}ms; throttled to 1 line / 5s per kind)");
+    }
+
     [UnmanagedCallersOnly]
     public static void OnTick( byte simulating, byte first, byte last )
     {
+        var tick = Interlocked.Increment(ref _tickCounter);
         try
         {
+            var schedulerStart = System.Diagnostics.Stopwatch.GetTimestamp();
             SchedulerManager.OnTick();
+            var schedulerMs = System.Diagnostics.Stopwatch.GetElapsedTime(schedulerStart).TotalMilliseconds;
+            MaybeLogSlowTick("scheduler", schedulerMs, tick);
 
-            foreach (var sub in Router.Get(CoreEvent.Tick)) sub.InvokeOnTick();
+            var subs = Router.Get(CoreEvent.Tick);
+            for (var i = 0; i < subs.Length; i++)
+            {
+                var subStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                subs[i].InvokeOnTick();
+                MaybeLogSlowTick($"subscriber[{i}]", System.Diagnostics.Stopwatch.GetElapsedTime(subStart).TotalMilliseconds, tick);
+            }
         }
         catch (Exception e)
         {

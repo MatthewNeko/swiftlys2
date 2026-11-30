@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using SwiftlyS2.Core.Events;
 using SwiftlyS2.Core.Natives;
 using SwiftlyS2.Core.Scheduler;
@@ -18,6 +18,43 @@ internal class PlayerManagerService : IPlayerManagerService
     private readonly IEngineService _engineService;
     public static ConcurrentDictionary<int, IPlayer> PlayerObjects { get; } = new();
     public static ConcurrentDictionary<ulong, IPlayer> SessionIdToPlayerObjects { get; } = new();
+    public static ConcurrentDictionary<ulong, IPlayer> SteamIdToPlayerObjects { get; } = new();
+
+    // 玩家表不可变快照:仅在玩家注册/注销(主线程、低频)时重建。
+    // 每 tick 热路径(GetAllPlayers/GetAllValidPlayers/Collect)只读这份快照,
+    // 不再触碰 ConcurrentDictionary 的 Values/Count(它们要 AcquireAllLocks,
+    // 是主线程 OnTick 与后台线程争用的根源)。
+    private static IPlayer[] _playerSnapshot = [];
+
+    /// <summary>当前玩家表快照(只读,注册/注销时整体替换)。</summary>
+    public static IPlayer[] PlayerSnapshot => Volatile.Read(ref _playerSnapshot);
+
+    private static void RebuildSnapshot()
+    {
+        Volatile.Write(ref _playerSnapshot, [.. PlayerObjects.Values]);
+    }
+
+    // GetAllValidPlayers 的逐 tick 缓存:同一引擎 tick 内多个插件调用共享同一份结果。
+    // IsValid 过滤依赖实体状态,跨 tick 必须重建。
+    private volatile List<IPlayer> _validPlayersCache = [];
+    private volatile int _validPlayersCacheTick = int.MinValue;
+
+    private int GetCacheTick()
+    {
+        if (_engineService is Services.EngineService engine)
+        {
+            try
+            {
+                return engine.TickCount;
+            }
+            catch
+            {
+                // GlobalVars 尚未就绪(极早期)
+            }
+        }
+        // 退化:粗粒度 15ms 时间片,约等于一个 tick
+        return (int)(Environment.TickCount64 / 15);
+    }
 
     public PlayerManagerService( ITranslationService translationService, IEntitySystemService entitySystemService, IEngineService engineService )
     {
@@ -32,6 +69,11 @@ internal class PlayerManagerService : IPlayerManagerService
         var player = new Player(playerid, unauthorizedSteamID);
         _ = PlayerObjects.TryAdd(playerid, player);
         _ = SessionIdToPlayerObjects.TryAdd(player.SessionId, player);
+        if (unauthorizedSteamID != 0)
+        {
+            SteamIdToPlayerObjects[unauthorizedSteamID] = player;
+        }
+        RebuildSnapshot();
     }
 
     internal static Player? GetPlayerObject( int playerid )
@@ -45,9 +87,16 @@ internal class PlayerManagerService : IPlayerManagerService
         {
             var p = (Player)player;
             _ = SessionIdToPlayerObjects.TryRemove(p.SessionId, out var _);
+            var steamId = p.UnauthorizedSteamID;
+            if (steamId != 0)
+            {
+                // 仅当映射仍指向该玩家时移除,避免误删重连玩家的最新映射
+                _ = ((ICollection<KeyValuePair<ulong, IPlayer>>)SteamIdToPlayerObjects).Remove(new(steamId, player));
+            }
             p.Dispose();
             _ = PlayerObjects.TryRemove(playerid, out var _);
         }
+        RebuildSnapshot();
     }
 
     public int PlayerCount => NativePlayerManager.GetPlayerCount();
@@ -98,12 +147,22 @@ internal class PlayerManagerService : IPlayerManagerService
 
     public IEnumerable<IPlayer> GetAllPlayers()
     {
-        return PlayerObjects.Values;
+        return PlayerSnapshot;
     }
 
     public IEnumerable<IPlayer> GetAllValidPlayers()
     {
-        return Collect(false, -1, false);
+        var tick = GetCacheTick();
+        var cached = _validPlayersCache;
+        if (_validPlayersCacheTick == tick)
+        {
+            return cached;
+        }
+
+        var result = Collect(false, -1, false);
+        _validPlayersCacheTick = tick;
+        _validPlayersCache = result;
+        return result;
     }
 
     public IEnumerable<IPlayer> FindTargettedPlayers( IPlayer player, string target, TargetSearchMode searchMode,
@@ -201,9 +260,12 @@ internal class PlayerManagerService : IPlayerManagerService
 
     private List<IPlayer> Collect( bool botsOnly, int team, bool aliveOnly )
     {
-        var result = new List<IPlayer>(PlayerObjects.Count);
-        foreach (var p in PlayerObjects.Values)
+        var snapshot = PlayerSnapshot;
+        var result = new List<IPlayer>(snapshot.Length);
+        foreach (var p in snapshot)
         {
+            // 快照里可能短暂存在刚被注销(disposed)的玩家,跳过以避免抛异常
+            if (p is not Player player || player.IsDisposed) continue;
             if (!p.IsValid) continue;
             if (botsOnly && !p.IsFakeClient) continue;
 
