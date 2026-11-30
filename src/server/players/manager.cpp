@@ -23,6 +23,8 @@
 #include <api/shared/profiler.h>
 #include <api/utils/bitvec.h>
 
+#include <server/commands/manager.h>
+
 #include <core/entrypoint.h>
 
 #include <public/tier0/recipientfilter.h>
@@ -112,6 +114,8 @@ void OnGameFramePlayerHook(void* _this, bool simulate, bool first, bool last)
     reinterpret_cast<decltype(&OnGameFramePlayerHook)>(g_OnGameFramePlayerHook.GetOriginal())(_this, simulate, first, last);
 
     PROFILE_FUNCTION();
+
+    FlushPendingIpBans();
 
     if (g_pOnGameTickCallback)
         g_pOnGameTickCallback(simulate, first, last);

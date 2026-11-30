@@ -65,4 +65,7 @@ private:
     std::vector<std::string> m_silentCommandPrefixes;
 };
 
+// Flushes the deferred addip/banip commands once per game frame (engine crash guard, see manager.cpp).
+void FlushPendingIpBans();
+
 #endif

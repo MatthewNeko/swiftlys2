@@ -27,9 +27,14 @@
 #include <api/shared/hookresult.h>
 #include <api/shared/string.h>
 
+#include <public/engine2/networkgameserverbase.h>
+
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <mutex>
 #include <shared_mutex>
@@ -367,11 +372,113 @@ static std::string GetChatText(const CCommand& args)
     return std::string(text);
 }
 
+// ---------------------------------------------------------------------------
+// addip/banip crash guard
+//
+// The engine's addip/banip handler kicks every online client whose address
+// matches the new filter entry by dereferencing CServerSideClientBase::m_NetChannel
+// (gamedata offset 0x58) without a null check. A real client that is connected
+// but transiently carries no channel (slot reserved / mid-disconnect) makes the
+// dispatch segfault the server (observed as SEGV_MAPERR @ 0x0 inside engine2's
+// kick loop). Fake clients are skipped by the engine's own fake-player check
+// (reads m_bFakePlayer, offset 0xA0) and empty slots are not connected, so only
+// the transient state above is dangerous. Such commands get deferred to the next
+// game frames; if the state persists too long the ban is dropped loudly instead
+// of taking the server down.
+// ---------------------------------------------------------------------------
+static std::mutex g_pendingIpBansMutex;
+static std::deque<std::string> g_pendingIpBans;
+static std::chrono::steady_clock::time_point g_pendingIpBansSince{};
+static constexpr std::chrono::seconds kIpBanDeferTimeout{10};
+
+static bool IsIpBanCommand(const CCommand& args)
+{
+    if (args.ArgC() < 1) return false;
+
+    const std::string command = str_tolower(args.Arg(0));
+    return command == "addip" || command == "banip";
+}
+
+// Mirrors the engine's kick-loop filters: a client the loop would process while
+// its net channel pointer is null means dispatching addip/banip right now would crash.
+static bool HasNullNetChannelClient()
+{
+    const auto gameserver = g_pGameNetworkServerService->GetIGameServer();
+    if (!gameserver) return false;
+
+    constexpr int kSignonStateConnected = 2; // SIGNONSTATE_CONNECTED
+
+    const int netChannelOffset = g_pGameDataManager->GetOffsets()->Fetch("CServerSideClientBase::m_NetChannel");
+    const int fakePlayerOffset = g_pGameDataManager->GetOffsets()->Fetch("CServerSideClientBase::m_bFakePlayer");
+    const int signonStateOffset = g_pGameDataManager->GetOffsets()->Fetch("CServerSideClientBase::m_nSignonState");
+    if (netChannelOffset <= 0 || fakePlayerOffset <= 0 || signonStateOffset <= 0) return false;
+
+    const int count = gameserver->m_Clients.Count();
+    for (int i = 0; i < count; ++i)
+    {
+        const auto client = gameserver->m_Clients.Element(i);
+        if (!client) continue;
+
+        const auto signonState = *reinterpret_cast<const int*>(reinterpret_cast<uintptr_t>(client) + signonStateOffset);
+        if (signonState < kSignonStateConnected) continue; // empty/reserved slot: the engine skips it
+
+        if (*reinterpret_cast<const bool*>(reinterpret_cast<uintptr_t>(client) + fakePlayerOffset)) continue; // bot: channel-less by design, skipped by the engine
+
+        if (*reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(client) + netChannelOffset) != nullptr) continue;
+
+        return true;
+    }
+    return false;
+}
+
+// Runs every game frame (player manager) and flushes the deferred addip/banip
+// commands once the engine's client list is safe to iterate again.
+void FlushPendingIpBans()
+{
+    std::deque<std::string> ready;
+    {
+        std::lock_guard lock(g_pendingIpBansMutex);
+        if (g_pendingIpBans.empty()) return;
+
+        if (HasNullNetChannelClient())
+        {
+            if (std::chrono::steady_clock::now() - g_pendingIpBansSince < kIpBanDeferTimeout)
+                return;
+
+            g_pLogger->Warning("Commands", std::format("A connected client without a net channel persisted for more than {} seconds; dropping {} deferred IP ban command(s) to avoid crashing the server.\n",
+                kIpBanDeferTimeout.count(), g_pendingIpBans.size()));
+            g_pendingIpBans.clear();
+            return;
+        }
+
+        ready.swap(g_pendingIpBans);
+    }
+
+    for (const auto& commandLine : ready)
+        g_pGameEngine->ServerCommand(commandLine.c_str());
+}
+
 void DispatchConCommand(void* thisPtr, ConCommandRef cmd, const CCommandContext& ctx, const CCommand& args)
 {
     PROFILE_FUNCTION();
 
     int playerid = ctx.GetPlayerSlot().Get();
+
+    // addip/banip crash guard: defer while the engine's kick loop would dereference a null net channel
+    if (IsIpBanCommand(args))
+    {
+        std::lock_guard lock(g_pendingIpBansMutex);
+        if (HasNullNetChannelClient())
+        {
+            if (g_pendingIpBans.empty())
+            {
+                g_pendingIpBansSince = std::chrono::steady_clock::now();
+                g_pLogger->Warning("Commands", std::format("Deferred \"{}\": a connected client without a net channel is present (the engine's addip/banip kick loop would crash); retrying next game frame(s).\n", args.GetCommandString()));
+            }
+            g_pendingIpBans.push_back(args.GetCommandString());
+            return;
+        }
+    }
 
     std::string chatText;
     bool shouldSend = true;
